@@ -13,7 +13,7 @@ cat > settings.json << 'EOF'
   "dry_run": true,
   "threads": 4,
   "tolerance": 5,
-  "pool": "/mnt/pool"
+  "pool": "/mnt/mosarray"
 }
 EOF
 
