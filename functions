@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+
+PLUGIN="mergerfs_rebalance"
+PLUGIN_DIR="/usr/bin/plugins"
+SCRIPT="$PLUGIN_DIR/mergerfs-rebalance.sh"
+LOG_FILE="/var/log/mos/plugins/$PLUGIN/rebalance.log"
+
+install() {
+  mkdir -p $PLUGIN_DIR
+  cp bin/mergerfs-rebalance.sh $SCRIPT
+  chmod +x $SCRIPT
+}
+
+uninstall() {
+  rm -f $SCRIPT
+}
+
+rebalance() {
+  $SCRIPT "$@"
+}
+
+logs() {
+  tail -n 200 "$LOG_FILE"
+}
+
+status() {
+  grep PROGRESS "$LOG_FILE" | tail -1
+}

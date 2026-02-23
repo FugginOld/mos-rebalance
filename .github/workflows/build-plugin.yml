@@ -1,0 +1,27 @@
+name: Build MOS Plugin
+
+on:
+  push:
+    branches: [main]
+  release:
+    types: [created]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare
+        run: |
+          chmod +x functions
+          chmod +x bin/mergerfs-rebalance.sh
+          mkdir -p build/usr/bin/plugins
+          cp bin/mergerfs-rebalance.sh build/usr/bin/plugins/
+          cp functions build/
+          cp -r page build/
+          cp settings.json build/
+          cp VERSION build/
+      - name: Package
+        run: |
+          cd build
+          tar -czf ../mos-plugin.tar.gz *
