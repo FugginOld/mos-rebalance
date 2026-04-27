@@ -53,9 +53,9 @@ chmod +x functions
 cat > bin/mergerfs-rebalance.sh << 'EOF'
 #!/usr/bin/env bash
 
-POOL="$1"
-DRY_RUN="$2"
-TOLERANCE="$3"
+POOL="${1:-/mnt/mosarray}"
+DRY_RUN="${2:-true}"
+TOLERANCE="${3:-5}"
 THREADS="${4:-4}"
 
 PLUGIN="mergerfs_rebalance"
@@ -66,12 +66,197 @@ mkdir -p "$LOG_DIR"
 : > "$LOG_FILE"
 
 log() {
-  echo "$(date '+%F %T') $1" | tee -a "$LOG_FILE"
+  echo "$(date '+%F %T') $*" | tee -a "$LOG_FILE"
 }
 
-log "Starting rebalance"
+die() {
+  log "ERROR: $*"
+  exit 1
+}
 
-sleep 2
+# ---- Detect mergerfs layout ----
+detect_mergerfs_branches() {
+  local pool="$1"
+
+  # Find the mergerfs mount entry for this pool path
+  local mount_line
+  mount_line=$(awk -v pool="$pool" '$2 == pool && $3 == "fuse.mergerfs"' /proc/mounts | head -1)
+
+  if [[ -z "$mount_line" ]]; then
+    die "No mergerfs mount found for pool: $pool"
+  fi
+
+  log "Detected mergerfs mount: $mount_line"
+
+  # The source field (field 1) contains colon-separated branch paths, e.g.:
+  # /mnt/disk1:/mnt/disk2:/mnt/disk3
+  local source
+  source=$(echo "$mount_line" | awk '{print $1}')
+
+  # Strip any per-branch policy suffixes (e.g. /mnt/disk1=RW -> /mnt/disk1)
+  echo "$source" | tr ':' '\n' | sed 's/=.*//'
+}
+
+# ---- Detect snapraid data drives ----
+detect_snapraid_data_drives() {
+  local conf="${1:-/etc/snapraid.conf}"
+  if [[ ! -f "$conf" ]]; then
+    log "WARNING: $conf not found — skipping snapraid drive cross-check"
+    return
+  fi
+  grep -E '^data[[:space:]]' "$conf" | awk '{print $3}'
+}
+
+# ---- Disk space helpers ----
+get_avail_kb() {
+  df --output=avail "$1" 2>/dev/null | tail -1 | tr -d ' '
+}
+
+# Returns how many percent below the average a given available-KB value is.
+# A positive result means the branch is overfull; negative means it has surplus.
+pct_below_avg() {
+  local avail="$1"
+  local avg="$2"
+  if (( avg > 0 )); then
+    echo $(( (avg - avail) * 100 / avg ))
+  else
+    echo 0
+  fi
+}
+
+# ---- Rebalance ----
+rebalance_pool() {
+  local pool="$1"
+  local dry_run="$2"
+  local tolerance="$3"
+
+  log "Detecting mergerfs layout for pool: $pool"
+
+  local branches
+  mapfile -t branches < <(detect_mergerfs_branches "$pool")
+
+  if [[ ${#branches[@]} -eq 0 ]]; then
+    die "No mergerfs branches found for pool: $pool"
+  fi
+
+  log "Found ${#branches[@]} branch(es): ${branches[*]}"
+
+  # Cross-check with snapraid data drives
+  local snapraid_drives
+  mapfile -t snapraid_drives < <(detect_snapraid_data_drives)
+  if [[ ${#snapraid_drives[@]} -gt 0 ]]; then
+    log "Snapraid data drives: ${snapraid_drives[*]}"
+    # Warn about any branch not covered by snapraid
+    for branch in "${branches[@]}"; do
+      local found=false
+      for sd in "${snapraid_drives[@]}"; do
+        [[ "$branch" == "$sd" || "$branch" == "${sd%/}" ]] && found=true && break
+      done
+      $found || log "WARNING: branch $branch is not listed as a snapraid data drive"
+    done
+  fi
+
+  # Collect available space per branch
+  declare -A avail_map
+  local total_avail=0
+  for branch in "${branches[@]}"; do
+    local avail
+    avail=$(get_avail_kb "$branch")
+    avail_map["$branch"]=$avail
+    total_avail=$(( total_avail + avail ))
+    log "  $branch: ${avail} KB available"
+  done
+
+  local n=${#branches[@]}
+  local avg_avail=$(( total_avail / n ))
+  log "Average available across branches: ${avg_avail} KB (tolerance: ${tolerance}%)"
+
+  local moved=0
+  local errors=0
+
+  for src_branch in "${branches[@]}"; do
+    local src_avail=${avail_map[$src_branch]}
+    # Skip if src is not significantly below average (i.e. not overfull)
+    local diff_pct
+    diff_pct=$(pct_below_avg "$src_avail" "$avg_avail")
+    if (( diff_pct <= tolerance )); then
+      continue
+    fi
+
+    log "Branch $src_branch is overfull (${src_avail} KB avail, ${diff_pct}% below average)"
+
+    while IFS= read -r -d '' file; do
+      # Refresh src available after each move
+      src_avail=${avail_map[$src_branch]}
+      diff_pct=$(pct_below_avg "$src_avail" "$avg_avail")
+      (( diff_pct <= tolerance )) && break
+
+      local file_size
+      file_size=$(du -sk "$file" 2>/dev/null | awk '{print $1}')
+      [[ -z "$file_size" || "$file_size" -eq 0 ]] && continue
+
+      # Find the branch with the most free space (that isn't the source).
+      # rsync is used instead of mv because mergerfs branches can span different
+      # physical filesystems, making atomic rename (mv) unreliable across them.
+      local best_target=""
+      local best_avail=0
+      for tgt_branch in "${branches[@]}"; do
+        [[ "$tgt_branch" == "$src_branch" ]] && continue
+        local tgt_avail=${avail_map[$tgt_branch]}
+        if (( tgt_avail > best_avail && tgt_avail > file_size )); then
+          best_avail=$tgt_avail
+          best_target=$tgt_branch
+        fi
+      done
+
+      [[ -z "$best_target" ]] && continue
+
+      local rel_path="${file#${src_branch}/}"
+      local dest="${best_target}/${rel_path}"
+      local dest_dir
+      dest_dir=$(dirname "$dest")
+
+      if [[ "$dry_run" == "true" ]]; then
+        log "DRY-RUN: would move $file -> $dest"
+      else
+        if mkdir -p "$dest_dir" && rsync -a --remove-source-files "$file" "$dest"; then
+          # File removed from src: src gains free space; file added to target: target loses space
+          avail_map[$src_branch]=$(( src_avail + file_size ))
+          avail_map[$best_target]=$(( best_avail - file_size ))
+          moved=$(( moved + 1 ))
+          log "Moved: $file -> $dest"
+        else
+          errors=$(( errors + 1 ))
+          log "ERROR: failed to move $file -> $dest"
+        fi
+      fi
+    done < <(find "$src_branch" -type f -print0 2>/dev/null)
+  done
+
+  log "Rebalance complete. Moved: $moved file(s), Errors: $errors"
+  log "PROGRESS:90"
+}
+
+# ---- Main ----
+log "Starting rebalance: pool=$POOL dry_run=$DRY_RUN tolerance=$TOLERANCE threads=$THREADS"
+
+rebalance_pool "$POOL" "$DRY_RUN" "$TOLERANCE"
+
+# ---- Run snapraid sync ----
+if command -v snapraid &>/dev/null; then
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log "DRY-RUN: would run: snapraid sync"
+  else
+    log "Running snapraid sync..."
+    if snapraid sync 2>&1 | tee -a "$LOG_FILE"; then
+      log "Snapraid sync complete"
+    else
+      log "ERROR: snapraid sync failed"
+    fi
+  fi
+else
+  log "WARNING: snapraid binary not found — skipping sync"
+fi
 
 log "PROGRESS:100"
 log "Completed"
