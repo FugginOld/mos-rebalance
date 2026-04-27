@@ -20,28 +20,30 @@ This document explains how to install and run `mergerfs-rebalance.sh` — the co
 
 ### Option A — Via the plugin installer (recommended for MOS)
 
-Run `setup.sh` from the repository root once to scaffold all plugin files and install the script:
+> **Warning:** `setup.sh` is a scaffolding/regeneration script — it overwrites tracked files including `functions`, `settings.json`, `README.md`, and `bin/mergerfs-rebalance.sh` using `cat > …`. Do **not** run it if you have local edits to those files. It does **not** install anything to `/usr/bin/plugins`; that is done by the `install` function in the next step.
+
+If you still want to regenerate all plugin files from scratch, run from the repository root:
 
 ```bash
 bash setup.sh
 ```
 
-Then install the plugin through the `functions` helper:
+Then install the plugin through the `functions` helper (requires root):
 
 ```bash
-source functions
-install
+source ./functions
+sudo bash -c "$(declare -f install); install"
 ```
 
 This copies `bin/mergerfs-rebalance.sh` to `/usr/bin/plugins/mergerfs-rebalance.sh` and makes it executable.
 
 ### Option B — Manual
 
-Copy the script to any location on your `$PATH` and mark it executable:
+Copy the script to any location on your `$PATH` and mark it executable (requires root for system-wide paths):
 
 ```bash
-cp bin/mergerfs-rebalance.sh /usr/local/bin/mergerfs-rebalance.sh
-chmod +x /usr/local/bin/mergerfs-rebalance.sh
+sudo cp bin/mergerfs-rebalance.sh /usr/local/bin/mergerfs-rebalance.sh
+sudo chmod +x /usr/local/bin/mergerfs-rebalance.sh
 ```
 
 ---
@@ -114,17 +116,17 @@ You can also call plugin functions programmatically through the MOS API:
 
 ```bash
 # Trigger a rebalance
-curl -X POST /mos/plugins/executefunction \
+curl -X POST http://<mos-host>:<port>/mos/plugins/executefunction \
   -H 'Content-Type: application/json' \
   -d '{"plugin":"mergerfs_rebalance","function":"rebalance"}'
 
 # Fetch the last 200 log lines
-curl -X POST /mos/plugins/executefunction \
+curl -X POST http://<mos-host>:<port>/mos/plugins/executefunction \
   -H 'Content-Type: application/json' \
   -d '{"plugin":"mergerfs_rebalance","function":"logs"}'
 
 # Get the latest progress marker
-curl -X POST /mos/plugins/executefunction \
+curl -X POST http://<mos-host>:<port>/mos/plugins/executefunction \
   -H 'Content-Type: application/json' \
   -d '{"plugin":"mergerfs_rebalance","function":"status"}'
 ```
@@ -161,5 +163,5 @@ Progress markers (`PROGRESS:90`, `PROGRESS:100`) are embedded in the log and are
 |---|---|---|
 | `No mergerfs mount found for pool: …` | The pool path is not a `fuse.mergerfs` mount | Check `cat /proc/mounts` and verify the mount point |
 | `No branches with readable free space found` | A branch path is unmounted or the disk is failing | Run `df <branch>` manually and check disk health |
-| `ERROR: failed to move … -> …` | rsync failure (permissions, no space, I/O error) | Check disk health and rsync error output in the log |
+| `ERROR: failed to move … -> …` *(substring match)* | rsync failure (permissions, no space, I/O error) | Check disk health and rsync error output in the log |
 | `snapraid sync failed` | snapraid configuration or disk error | Run `snapraid status` / `snapraid check` and review snapraid logs |
